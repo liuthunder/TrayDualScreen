@@ -266,65 +266,104 @@ bool ShouldSuppressDuplicateClick() {
     return false;
 }
 
-int ScaleIconCoordinate(int value, int iconSize) {
-    return MulDiv(value, iconSize, kDesignIconSize);
+bool InsideRoundedRect(float x, float y, float left, float top, float right, float bottom, float radius) {
+    if (x < left || x > right || y < top || y > bottom) {
+        return false;
+    }
+
+    const float dx = (x < left + radius) ? left + radius - x : (x > right - radius ? x - (right - radius) : 0.0f);
+    const float dy = (y < top + radius) ? top + radius - y : (y > bottom - radius ? y - (bottom - radius) : 0.0f);
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+bool InsideTriangle(float x, float y, float ax, float ay, float bx, float by, float cx, float cy) {
+    const float d1 = (x - bx) * (ay - by) - (ax - bx) * (y - by);
+    const float d2 = (x - cx) * (by - cy) - (bx - cx) * (y - cy);
+    const float d3 = (x - ax) * (cy - ay) - (cx - ax) * (y - ay);
+    return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
+}
+
+// 16x16 设计网格上的图形：左屏实心（当前屏）、右屏描边（目标屏）、下方右向箭头。
+bool IsInsideGlyph(float x, float y) {
+    if (InsideRoundedRect(x, y, 1.0f, 3.0f, 7.2f, 9.0f, 1.4f)) {
+        return true;
+    }
+    if (InsideRoundedRect(x, y, 8.8f, 3.0f, 15.0f, 9.0f, 1.4f) &&
+        !InsideRoundedRect(x, y, 9.8f, 4.0f, 14.0f, 8.0f, 0.4f)) {
+        return true;
+    }
+    if (x >= 1.8f && x <= 9.8f && y >= 11.4f && y <= 12.6f) {
+        return true;
+    }
+    return InsideTriangle(x, y, 13.8f, 12.0f, 9.4f, 9.6f, 9.4f, 14.4f);
 }
 
 HICON CreateTrayIcon() {
-    int iconSize = GetSystemMetrics(SM_CXSMICON);
+    // 任务栏会把 SM_CXSMICON 的小图标再放大 1.5 倍绘制，按放大后的尺寸出图才不会被拉伸糊掉。
+    int iconSize = MulDiv(GetSystemMetrics(SM_CXSMICON), 3, 2);
     if (iconSize < kDesignIconSize) {
         iconSize = kDesignIconSize;
     }
 
-    HDC screenDc = GetDC(nullptr);
-    if (screenDc == nullptr) {
-        return nullptr;
-    }
+    // 32 位 DIB：背景完全透明，只画图形本身，天然与任务栏同色，且带 alpha 抗锯齿。
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = iconSize;
+    bitmapInfo.bmiHeader.biHeight = -iconSize;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
 
-    HDC colorDc = CreateCompatibleDC(screenDc);
-    HDC maskDc = CreateCompatibleDC(screenDc);
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, iconSize, iconSize);
-    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
-    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr) {
+    void* pixels = nullptr;
+    HDC screenDc = GetDC(nullptr);
+    HBITMAP colorBitmap = CreateDIBSection(screenDc, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (screenDc != nullptr) {
+        ReleaseDC(nullptr, screenDc);
+    }
+    if (colorBitmap == nullptr || pixels == nullptr) {
         if (colorBitmap != nullptr) {
             DeleteObject(colorBitmap);
         }
-        if (maskBitmap != nullptr) {
-            DeleteObject(maskBitmap);
-        }
-        if (colorDc != nullptr) {
-            DeleteDC(colorDc);
-        }
-        if (maskDc != nullptr) {
-            DeleteDC(maskDc);
-        }
-        ReleaseDC(nullptr, screenDc);
         return nullptr;
     }
 
-    HGDIOBJ previousColorBitmap = SelectObject(colorDc, colorBitmap);
+    constexpr int kSamples = 5;
+    constexpr BYTE kRed = 34;
+    constexpr BYTE kGreen = 197;
+    constexpr BYTE kBlue = 94;
+    const float step = static_cast<float>(kDesignIconSize) / static_cast<float>(iconSize);
+    auto* pixelData = static_cast<DWORD*>(pixels);
+    for (int y = 0; y < iconSize; ++y) {
+        for (int x = 0; x < iconSize; ++x) {
+            int covered = 0;
+            for (int sampleY = 0; sampleY < kSamples; ++sampleY) {
+                for (int sampleX = 0; sampleX < kSamples; ++sampleX) {
+                    const float designX = (x + (sampleX + 0.5f) / kSamples) * step;
+                    const float designY = (y + (sampleY + 0.5f) / kSamples) * step;
+                    if (IsInsideGlyph(designX, designY)) {
+                        ++covered;
+                    }
+                }
+            }
+            const BYTE alpha = static_cast<BYTE>(covered * 255 / (kSamples * kSamples));
+            // 32bpp DIB 的内存顺序是 BGRA（低字节为 B），预乘 alpha 以免出现亮边。
+            pixelData[y * iconSize + x] = (static_cast<DWORD>(alpha) << 24) |
+                (static_cast<DWORD>(MulDiv(kRed, alpha, 255)) << 16) |
+                (static_cast<DWORD>(MulDiv(kGreen, alpha, 255)) << 8) |
+                static_cast<DWORD>(MulDiv(kBlue, alpha, 255));
+        }
+    }
+
+    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
+    if (maskBitmap == nullptr) {
+        DeleteObject(colorBitmap);
+        return nullptr;
+    }
+    HDC maskDc = CreateCompatibleDC(nullptr);
     HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
-
-    RECT iconBounds{0, 0, iconSize, iconSize};
-    FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
-
-    // 双屏图形：两块屏幕，一块实心（当前），一块空心（目标）。
-    HBRUSH accentBrush = CreateSolidBrush(RGB(14, 165, 233));
-    HPEN accentPen = CreatePen(PS_SOLID, 1, RGB(14, 165, 233));
-    HGDIOBJ previousBrush = SelectObject(colorDc, accentBrush);
-    HGDIOBJ previousPen = SelectObject(colorDc, accentPen);
-    Rectangle(colorDc, ScaleIconCoordinate(2, iconSize), ScaleIconCoordinate(4, iconSize),
-              ScaleIconCoordinate(8, iconSize), ScaleIconCoordinate(10, iconSize));
-    SelectObject(colorDc, GetStockObject(WHITE_BRUSH));
-    Rectangle(colorDc, ScaleIconCoordinate(9, iconSize), ScaleIconCoordinate(4, iconSize),
-              ScaleIconCoordinate(15, iconSize), ScaleIconCoordinate(10, iconSize));
-    MoveToEx(colorDc, ScaleIconCoordinate(4, iconSize), ScaleIconCoordinate(12, iconSize), nullptr);
-    LineTo(colorDc, ScaleIconCoordinate(12, iconSize), ScaleIconCoordinate(12, iconSize));
-    SelectObject(colorDc, previousBrush);
-    SelectObject(colorDc, previousPen);
-    DeleteObject(accentBrush);
-    DeleteObject(accentPen);
+    PatBlt(maskDc, 0, 0, iconSize, iconSize, BLACKNESS);
+    SelectObject(maskDc, previousMaskBitmap);
+    DeleteDC(maskDc);
 
     ICONINFO iconInfo{};
     iconInfo.fIcon = TRUE;
@@ -332,13 +371,8 @@ HICON CreateTrayIcon() {
     iconInfo.hbmMask = maskBitmap;
     HICON iconHandle = CreateIconIndirect(&iconInfo);
 
-    SelectObject(colorDc, previousColorBitmap);
-    SelectObject(maskDc, previousMaskBitmap);
     DeleteObject(colorBitmap);
     DeleteObject(maskBitmap);
-    DeleteDC(colorDc);
-    DeleteDC(maskDc);
-    ReleaseDC(nullptr, screenDc);
     return iconHandle;
 }
 

@@ -472,8 +472,10 @@ try {
         }
         Start-Sleep -Milliseconds 100
     }
+    # 原值可能指向别的路径（例如 dist 里的发布副本），切回来只要求启用状态一致、命令指向当前 exe。
+    $expectedRestoredValue = if ($null -eq $script:originalStartupValue) { $null } else { $expectedCommand }
     Write-TestResult `
-        ($toggleBackSucceeded -and ($restoredValue -eq $script:originalStartupValue)) `
+        ($toggleBackSucceeded -and ($restoredValue -eq $expectedRestoredValue)) `
         'startup menu toggles back to the original state'
 
     $exitSucceeded = Invoke-TrayMenuItem -CommandId $menuExitCommand
