@@ -415,7 +415,9 @@ try {
         $wmLeftButtonUp) | Out-Null
 
     $moved = Wait-WindowMovedAndMaximized -Window $script:testForm.Handle -InitialMonitor $monitorBeforeClick
-    Write-TestResult $moved 'left click moves the active window to the other monitor and maximizes it'
+    $afterMonitor = [System.Windows.Forms.Screen]::FromHandle($script:testForm.Handle).DeviceName
+    $zoomedState = [TrayDualScreenTestNative]::IsZoomed($script:testForm.Handle)
+    Write-TestResult $moved "left click moves the active window to the other monitor and maximizes it (from=$monitorBeforeClick to=$afterMonitor zoomed=$zoomedState)"
     Write-TestResult `
         ([TrayDualScreenTestNative]::GetForegroundWindow() -eq $script:testForm.Handle) `
         'left click keeps the moved window active (focus restored)'
