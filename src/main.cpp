@@ -284,18 +284,19 @@ bool InsideTriangle(float x, float y, float ax, float ay, float bx, float by, fl
 }
 
 // 16x16 设计网格上的图形：左屏实心（当前屏）、右屏描边（目标屏）、下方右向箭头。
+// 只留 0.5 的设计边距，尽可能占满图标，小尺寸下才显得够大。
 bool IsInsideGlyph(float x, float y) {
-    if (InsideRoundedRect(x, y, 1.0f, 3.0f, 7.2f, 9.0f, 1.4f)) {
+    if (InsideRoundedRect(x, y, 0.5f, 0.9f, 7.6f, 8.7f, 1.5f)) {
         return true;
     }
-    if (InsideRoundedRect(x, y, 8.8f, 3.0f, 15.0f, 9.0f, 1.4f) &&
-        !InsideRoundedRect(x, y, 9.8f, 4.0f, 14.0f, 8.0f, 0.4f)) {
+    if (InsideRoundedRect(x, y, 8.4f, 0.9f, 15.5f, 8.7f, 1.5f) &&
+        !InsideRoundedRect(x, y, 9.4f, 1.9f, 14.5f, 7.7f, 0.5f)) {
         return true;
     }
-    if (x >= 1.8f && x <= 9.8f && y >= 11.4f && y <= 12.6f) {
+    if (x >= 1.2f && x <= 10.3f && y >= 11.3f && y <= 12.7f) {
         return true;
     }
-    return InsideTriangle(x, y, 13.8f, 12.0f, 9.4f, 9.6f, 9.4f, 14.4f);
+    return InsideTriangle(x, y, 15.5f, 12.0f, 10.3f, 9.4f, 10.3f, 14.6f);
 }
 
 HICON CreateTrayIcon() {
