@@ -1,0 +1,1 @@
+- [小工具项目需含 dist/docs/test](feedback_project_structure.md) — 发布 exe 放 dist；托盘点击后必须恢复原窗口焦点

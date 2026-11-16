@@ -1,13 +1,9 @@
 # TrayDualScreen
 
-TrayDualScreen 是一个 Windows 双屏托盘工具。程序启动后在系统托盘显示一个双屏图标，左键点击托盘图标即可把当前激活窗口移动到另一台显示器并最大化。
+TrayDualScreen 是一个 Windows 双屏托盘工具。程序启动后在系统托盘显示一个双屏图标：
 
-## 功能
-
-- 左键点击托盘图标：当前激活窗口移动到另一台显示器，并在目标显示器上最大化。
-- 只有一台显示器时不做任何操作。
-- 右键点击托盘图标打开菜单，可选择退出。
-- 托盘图标被 explorer 重启（TaskbarCreated）后自动重建。
+- 左键单击图标（或右键菜单中的“移动到另一显示器”）：把当前激活窗口移动到另一台显示器并最大化，同时把焦点还给这个窗口。
+- 右键单击图标：弹出菜单，可选择“移动到另一显示器”、切换“开机自启动”或退出程序。
 
 ## 适用场景
 
@@ -16,23 +12,37 @@ TrayDualScreen 是一个 Windows 双屏托盘工具。程序启动后在系统�
 
 ## 使用方法
 
-1. 启动 TrayDualScreen，程序最小化到系统托盘，不显示主窗口。
-2. 让目标窗口处于激活状态。
-3. 左键点击托盘图标，窗口即被移动到另一台显示器并最大化。
-4. 退出请使用托盘右键菜单中的退出项。
+1. 运行 `dist\TrayDualScreen.exe`（或 `build\Release\TrayDualScreen.exe`）。
+2. 程序驻留系统托盘，不显示主窗口。
+3. 激活任意窗口，左键点击托盘图标，窗口即移动到另一台显示器并最大化，且保持激活。
+4. 只有一台显示器时，窗口退化为在当前显示器最大化。
+5. 退出请使用托盘右键菜单中的“退出”。
 
-## 编译
+## 目录结构
+
+```text
+src/main.cpp                   全部 Win32 源码
+test/automation_regression.ps1 自动化回归脚本
+docs/设计文档.md                设计与实现说明
+dist/TrayDualScreen.exe        发布用 exe（构建后自动复制）
+build/                         本地构建产物（不入库）
+```
+
+## 构建
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
-.\build\Release\TrayDualScreen.exe
 ```
 
-（若使用 VS2022，把生成器换成 `"Visual Studio 17 2022"`。）
+构建完成后 `dist\TrayDualScreen.exe` 会自动更新。（若使用 VS2022，把生成器换成 `"Visual Studio 17 2022"`。）
 
-## 设计说明
+## 回归测试
 
-- 参考同目录下 `托盘键盘` 项目的结构：Win32 + 单文件 `src/main.cpp`，无第三方依赖。
-- 移动逻辑：先 `MonitorFromWindow` 取激活窗口所在显示器，`EnumDisplayMonitors` 找另一台显示器；若窗口处于最大化/最小化则先还原，`SetWindowPos` 移到目标显示器工作区后 `SW_MAXIMIZE`，保证最大化发生在目标显示器。
-- 通过 `EVENT_SYSTEM_FOREGROUND` 钩子跟踪真实前台窗口，避免点击托盘图标瞬间前台窗口变成自身。
+```powershell
+powershell -ExecutionPolicy Bypass -File .\test\automation_regression.ps1
+```
+
+脚本会自动启动程序，验证托盘图标、单实例、左键移动/最大化/焦点恢复、右键菜单、开机自启动切换和退出，结束后恢复注册表并清理测试窗口。
+
+更多实现说明见 [docs/设计文档.md](docs/设计文档.md)。

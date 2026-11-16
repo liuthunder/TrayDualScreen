@@ -9,151 +9,273 @@ namespace {
 
 constexpr wchar_t kWindowClassName[] = L"TrayDualScreenWindowClass";
 constexpr wchar_t kWindowTitle[] = L"TrayDualScreen";
-constexpr wchar_t kTooltipText[] = L"TrayDualScreen: \u79FB\u52A8\u6FC0\u6D3B\u7A97\u53E3\u5230\u53E6\u4E00\u663E\u793A\u5668";
+constexpr wchar_t kTrayTooltip[] = L"TrayDualScreen: \u79FB\u52A8\u6FC0\u6D3B\u7A97\u53E3\u5230\u53E6\u4E00\u663E\u793A\u5668";
+constexpr wchar_t kMoveMenuText[] = L"\u79FB\u52A8\u5230\u53E6\u4E00\u663E\u793A\u5668(&M)";
+constexpr wchar_t kStartupMenuText[] = L"\u5F00\u673A\u81EA\u542F\u52A8(&S)";
+constexpr wchar_t kExitMenuText[] = L"\u9000\u51FA(&X)";
+constexpr wchar_t kStartupRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kStartupRunValueName[] = L"TrayDualScreen";
+constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\TrayDualScreenSingleInstance";
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
+constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuExitCommand = 2000;
-constexpr UINT kIconSize = 16;
-constexpr UINT kTrayIconId = 1001;
+constexpr UINT kMenuStartupCommand = 2001;
+constexpr UINT kMenuMoveCommand = 2002;
+constexpr int kDesignIconSize = 16;
 
 UINT gTaskbarCreatedMessage = 0;
-
-HWINEVENTHOOK gForegroundHook = nullptr;
 HICON gTrayIcon = nullptr;
-HWND gLastForegroundWindow = nullptr;
-DWORD gLastForegroundTick = 0;
+bool gLaunchAtStartupEnabled = false;
+DWORD gLastClickTick = 0;
+HANDLE gSingleInstanceMutex = nullptr;
+HWINEVENTHOOK gForegroundHook = nullptr;
+HWND gTrackedWindow = nullptr;
+HWND gMenuTargetWindow = nullptr;
 
-HWND GetMovableForegroundWindow() {
-    HWND windowHandle = GetForegroundWindow();
-    if (windowHandle == nullptr || IsWindow(windowHandle) == FALSE || IsWindowVisible(windowHandle) == FALSE) {
-        return nullptr;
+bool AcquireSingleInstanceMutex() {
+    gSingleInstanceMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
+    if (gSingleInstanceMutex == nullptr) {
+        return true;
     }
 
-    HWND rootWindow = GetAncestor(windowHandle, GA_ROOT);
-    if (rootWindow != windowHandle) {
-        return nullptr;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(gSingleInstanceMutex);
+        gSingleInstanceMutex = nullptr;
+        return false;
+    }
+
+    return true;
+}
+
+void ReleaseSingleInstanceMutex() {
+    if (gSingleInstanceMutex == nullptr) {
+        return;
+    }
+
+    ReleaseMutex(gSingleInstanceMutex);
+    CloseHandle(gSingleInstanceMutex);
+    gSingleInstanceMutex = nullptr;
+}
+
+std::wstring GetStartupCommandValue() {
+    wchar_t executablePath[MAX_PATH]{};
+    const DWORD pathLength = GetModuleFileNameW(nullptr, executablePath, static_cast<DWORD>(std::size(executablePath)));
+    if (pathLength == 0 || pathLength >= std::size(executablePath)) {
+        return {};
+    }
+
+    return std::wstring(L"\"") + executablePath + L"\"";
+}
+
+bool IsLaunchAtStartupEnabled() {
+    wchar_t valueData[1024]{};
+    DWORD valueSize = sizeof(valueData);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        kStartupRunKeyPath,
+        kStartupRunValueName,
+        RRF_RT_REG_SZ,
+        nullptr,
+        valueData,
+        &valueSize);
+
+    return status == ERROR_SUCCESS && valueData[0] != L'\0';
+}
+
+bool SetLaunchAtStartupEnabled(bool enabled) {
+    if (enabled) {
+        const std::wstring commandValue = GetStartupCommandValue();
+        if (commandValue.empty()) {
+            return false;
+        }
+
+        HKEY runKey = nullptr;
+        if (RegCreateKeyExW(
+                HKEY_CURRENT_USER, kStartupRunKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE, nullptr, &runKey, nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+
+        const LSTATUS setStatus = RegSetValueExW(
+            runKey,
+            kStartupRunValueName,
+            0,
+            REG_SZ,
+            reinterpret_cast<const BYTE*>(commandValue.c_str()),
+            static_cast<DWORD>((commandValue.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(runKey);
+        return setStatus == ERROR_SUCCESS;
+    }
+
+    HKEY runKey = nullptr;
+    const LSTATUS openStatus = RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRunKeyPath, 0, KEY_SET_VALUE, &runKey);
+    if (openStatus == ERROR_FILE_NOT_FOUND) {
+        return true;
+    }
+    if (openStatus != ERROR_SUCCESS) {
+        return false;
+    }
+
+    const LSTATUS deleteStatus = RegDeleteValueW(runKey, kStartupRunValueName);
+    RegCloseKey(runKey);
+    return deleteStatus == ERROR_SUCCESS || deleteStatus == ERROR_FILE_NOT_FOUND;
+}
+
+void RefreshLaunchAtStartupState() {
+    gLaunchAtStartupEnabled = IsLaunchAtStartupEnabled();
+}
+
+bool IsTargetWindow(HWND windowHandle) {
+    if (windowHandle == nullptr || IsWindow(windowHandle) == FALSE || IsWindowVisible(windowHandle) == FALSE) {
+        return false;
+    }
+
+    if (GetAncestor(windowHandle, GA_ROOT) != windowHandle) {
+        return false;
     }
 
     wchar_t className[64]{};
-    GetClassNameW(rootWindow, className, static_cast<int>(std::size(className)));
+    GetClassNameW(windowHandle, className, static_cast<int>(std::size(className)));
     if (lstrcmpW(className, kWindowClassName) == 0 ||
         lstrcmpW(className, L"Shell_TrayWnd") == 0 ||
-        lstrcmpW(className, L"NotifyIconOverflowWindow") == 0) {
-        return nullptr;
+        lstrcmpW(className, L"NotifyIconOverflowWindow") == 0 ||
+        lstrcmpW(className, L"#32768") == 0) {
+        return false;
     }
 
-    if ((GetWindowLongW(rootWindow, GWL_STYLE) & WS_CAPTION) == 0) {
-        return nullptr;
-    }
-
-    return rootWindow;
+    return (GetWindowLongW(windowHandle, GWL_STYLE) & WS_CAPTION) != 0;
 }
 
+void CALLBACK HandleWinEvent(HWINEVENTHOOK, DWORD event, HWND eventWindow, LONG, LONG, DWORD, DWORD) {
+    if (event != EVENT_SYSTEM_FOREGROUND) {
+        return;
+    }
+
+    // 点击托盘图标可能让任务栏或本程序成为前台，这里持续记录用户最近激活过的真实窗口。
+    if (IsTargetWindow(eventWindow)) {
+        gTrackedWindow = eventWindow;
+    }
+}
+
+// 优先使用当前前台窗口；若托盘点击已经让前台变成任务栏/菜单，则回退到点击前记录的窗口。
+HWND GetTargetWindow() {
+    HWND foregroundWindow = GetForegroundWindow();
+    if (IsTargetWindow(foregroundWindow)) {
+        return foregroundWindow;
+    }
+
+    if (IsTargetWindow(gTrackedWindow)) {
+        return gTrackedWindow;
+    }
+
+    return nullptr;
+}
+
+struct OtherMonitorContext {
+    HMONITOR current;
+    HMONITOR other;
+};
+
 BOOL CALLBACK FindOtherMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM lParam) {
-    HMONITOR* otherMonitor = reinterpret_cast<HMONITOR*>(lParam);
-    if (*otherMonitor == nullptr) {
-        *otherMonitor = monitor;
+    OtherMonitorContext* context = reinterpret_cast<OtherMonitorContext*>(lParam);
+    if (context->other == nullptr && monitor != context->current) {
+        context->other = monitor;
     }
     return TRUE;
 }
 
-void MoveActiveWindowToOtherMonitor() {
-    HWND windowHandle = GetMovableForegroundWindow();
-    if (windowHandle == nullptr) {
-        return;
-    }
-
+void MoveWindowToOtherMonitor(HWND windowHandle) {
     const HMONITOR currentMonitor = MonitorFromWindow(windowHandle, MONITOR_DEFAULTTONEAREST);
-    HMONITOR otherMonitor = nullptr;
-    EnumDisplayMonitors(nullptr, nullptr, FindOtherMonitorProc, reinterpret_cast<LPARAM>(&otherMonitor));
-    if (otherMonitor == nullptr) {
-        return;
-    }
-    if (otherMonitor == currentMonitor) {
-        // 只有一台显示器时，EnumDisplayMonitors 只返回当前显示器，直接放弃。
-        return;
-    }
+    OtherMonitorContext monitorContext{currentMonitor, nullptr};
+    EnumDisplayMonitors(nullptr, nullptr, FindOtherMonitorProc, reinterpret_cast<LPARAM>(&monitorContext));
 
     MONITORINFO monitorInfo{};
     monitorInfo.cbSize = sizeof(monitorInfo);
-    if (GetMonitorInfoW(otherMonitor, &monitorInfo) == FALSE) {
+    // 只有一台显示器时没有“另一块屏”，退化为在当前屏最大化。
+    if (monitorContext.other == nullptr) {
+        monitorContext.other = currentMonitor;
+    }
+    if (GetMonitorInfoW(monitorContext.other, &monitorInfo) == FALSE) {
         return;
     }
 
-    if (IsIconic(windowHandle) != FALSE) {
-        ShowWindow(windowHandle, SW_RESTORE);
-    }
-    if (IsZoomed(windowHandle) != FALSE) {
+    if (IsIconic(windowHandle) != FALSE || IsZoomed(windowHandle) != FALSE) {
         ShowWindow(windowHandle, SW_RESTORE);
     }
 
     RECT windowRect{};
     GetWindowRect(windowHandle, &windowRect);
-    const int windowWidth = windowRect.right - windowRect.left;
-    const int windowHeight = windowRect.bottom - windowRect.top;
-
     SetWindowPos(
         windowHandle,
         nullptr,
         monitorInfo.rcWork.left,
         monitorInfo.rcWork.top,
-        windowWidth,
-        windowHeight,
+        windowRect.right - windowRect.left,
+        windowRect.bottom - windowRect.top,
         SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(windowHandle, SW_MAXIMIZE);
+}
+
+// 移动完成后把焦点和激活状态还给目标窗口，避免点击托盘后原窗口失活。
+void ActivateWindow(HWND windowHandle) {
+    const DWORD currentThreadId = GetCurrentThreadId();
+    const DWORD targetThreadId = GetWindowThreadProcessId(windowHandle, nullptr);
+    const bool attachInput = targetThreadId != 0 && targetThreadId != currentThreadId;
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, targetThreadId, TRUE);
+    }
+
+    GUITHREADINFO threadInfo{};
+    threadInfo.cbSize = sizeof(threadInfo);
+    HWND focusWindow = nullptr;
+    if (GetGUIThreadInfo(targetThreadId, &threadInfo) != FALSE) {
+        focusWindow = threadInfo.hwndFocus;
+    }
+
+    BringWindowToTop(windowHandle);
     SetForegroundWindow(windowHandle);
+    SetActiveWindow(windowHandle);
+    if (IsWindow(focusWindow) != FALSE) {
+        SetFocus(focusWindow);
+    }
+
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, targetThreadId, FALSE);
+    }
 }
 
-void CALLBACK HandleWinEvent(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
-    if (event != EVENT_SYSTEM_FOREGROUND) {
+void MoveActiveWindowToOtherMonitor(HWND explicitTarget = nullptr) {
+    HWND windowHandle = IsTargetWindow(explicitTarget) ? explicitTarget : GetTargetWindow();
+    if (windowHandle == nullptr) {
         return;
     }
 
-    // 点击托盘图标时本进程窗口会成为前台窗口，记录点击前最后一次真实前台窗口，
-    // 用于在无法取到前台窗口（如点击瞬间）时兜底。
-    HWND foregroundWindow = GetForegroundWindow();
-    if (foregroundWindow == nullptr || GetAncestor(foregroundWindow, GA_ROOT) != foregroundWindow) {
-        return;
-    }
-
-    wchar_t className[64]{};
-    GetClassNameW(foregroundWindow, className, static_cast<int>(std::size(className)));
-    if (lstrcmpW(className, kWindowClassName) == 0) {
-        return;
-    }
-
-    gLastForegroundWindow = foregroundWindow;
-    gLastForegroundTick = GetTickCount();
-}
-
-void InstallWindowTrackingHooks() {
-    gForegroundHook = SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_FOREGROUND,
-        nullptr,
-        HandleWinEvent,
-        0,
-        0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-}
-
-void RemoveWindowTrackingHooks() {
-    if (gForegroundHook != nullptr) {
-        UnhookWinEvent(gForegroundHook);
-        gForegroundHook = nullptr;
-    }
+    MoveWindowToOtherMonitor(windowHandle);
+    ActivateWindow(windowHandle);
+    gTrackedWindow = windowHandle;
 }
 
 bool ShouldSuppressDuplicateClick() {
-    constexpr DWORD kDuplicateWindowMs = 250;
+    constexpr DWORD kDuplicateWindowMs = 300;
     const DWORD currentTick = GetTickCount();
-    if (gLastForegroundTick != 0 && currentTick - gLastForegroundTick <= kDuplicateWindowMs &&
-        gLastForegroundWindow != nullptr) {
+    if (currentTick - gLastClickTick <= kDuplicateWindowMs) {
         return true;
     }
+
+    gLastClickTick = currentTick;
     return false;
 }
 
+int ScaleIconCoordinate(int value, int iconSize) {
+    return MulDiv(value, iconSize, kDesignIconSize);
+}
+
 HICON CreateTrayIcon() {
+    int iconSize = GetSystemMetrics(SM_CXSMICON);
+    if (iconSize < kDesignIconSize) {
+        iconSize = kDesignIconSize;
+    }
+
     HDC screenDc = GetDC(nullptr);
     if (screenDc == nullptr) {
         return nullptr;
@@ -161,26 +283,44 @@ HICON CreateTrayIcon() {
 
     HDC colorDc = CreateCompatibleDC(screenDc);
     HDC maskDc = CreateCompatibleDC(screenDc);
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, kIconSize, kIconSize);
-    HBITMAP maskBitmap = CreateBitmap(kIconSize, kIconSize, 1, 1, nullptr);
+    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDc, iconSize, iconSize);
+    HBITMAP maskBitmap = CreateBitmap(iconSize, iconSize, 1, 1, nullptr);
+    if (colorDc == nullptr || maskDc == nullptr || colorBitmap == nullptr || maskBitmap == nullptr) {
+        if (colorBitmap != nullptr) {
+            DeleteObject(colorBitmap);
+        }
+        if (maskBitmap != nullptr) {
+            DeleteObject(maskBitmap);
+        }
+        if (colorDc != nullptr) {
+            DeleteDC(colorDc);
+        }
+        if (maskDc != nullptr) {
+            DeleteDC(maskDc);
+        }
+        ReleaseDC(nullptr, screenDc);
+        return nullptr;
+    }
+
     HGDIOBJ previousColorBitmap = SelectObject(colorDc, colorBitmap);
     HGDIOBJ previousMaskBitmap = SelectObject(maskDc, maskBitmap);
 
-    RECT iconBounds{0, 0, static_cast<LONG>(kIconSize), static_cast<LONG>(kIconSize)};
+    RECT iconBounds{0, 0, iconSize, iconSize};
     FillRect(colorDc, &iconBounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    PatBlt(maskDc, 0, 0, kIconSize, kIconSize, WHITENESS);
+    PatBlt(maskDc, 0, 0, iconSize, iconSize, WHITENESS);
 
     // 双屏图形：两块屏幕，一块实心（当前），一块空心（目标）。
     HBRUSH accentBrush = CreateSolidBrush(RGB(14, 165, 233));
     HPEN accentPen = CreatePen(PS_SOLID, 1, RGB(14, 165, 233));
     HGDIOBJ previousBrush = SelectObject(colorDc, accentBrush);
     HGDIOBJ previousPen = SelectObject(colorDc, accentPen);
-    Rectangle(colorDc, 2, 4, 8, 10);
-    HBRUSH whiteBrush = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
-    SelectObject(colorDc, whiteBrush);
-    Rectangle(colorDc, 9, 4, 15, 10);
-    MoveToEx(colorDc, 4, 12, nullptr);
-    LineTo(colorDc, 12, 12);
+    Rectangle(colorDc, ScaleIconCoordinate(2, iconSize), ScaleIconCoordinate(4, iconSize),
+              ScaleIconCoordinate(8, iconSize), ScaleIconCoordinate(10, iconSize));
+    SelectObject(colorDc, GetStockObject(WHITE_BRUSH));
+    Rectangle(colorDc, ScaleIconCoordinate(9, iconSize), ScaleIconCoordinate(4, iconSize),
+              ScaleIconCoordinate(15, iconSize), ScaleIconCoordinate(10, iconSize));
+    MoveToEx(colorDc, ScaleIconCoordinate(4, iconSize), ScaleIconCoordinate(12, iconSize), nullptr);
+    LineTo(colorDc, ScaleIconCoordinate(12, iconSize), ScaleIconCoordinate(12, iconSize));
     SelectObject(colorDc, previousBrush);
     SelectObject(colorDc, previousPen);
     DeleteObject(accentBrush);
@@ -210,7 +350,7 @@ bool UpdateTrayIcon(HWND windowHandle, DWORD message) {
     notifyIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     notifyIcon.uCallbackMessage = kTrayCallbackMessage;
     notifyIcon.hIcon = gTrayIcon != nullptr ? gTrayIcon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-    lstrcpynW(notifyIcon.szTip, kTooltipText, static_cast<int>(std::size(notifyIcon.szTip)));
+    lstrcpynW(notifyIcon.szTip, kTrayTooltip, static_cast<int>(std::size(notifyIcon.szTip)));
     return Shell_NotifyIconW(message, &notifyIcon) == TRUE;
 }
 
@@ -220,9 +360,34 @@ void ShowContextMenu(HWND windowHandle, POINT cursorPosition) {
         return;
     }
 
-    AppendMenuW(menu, MF_STRING, kMenuExitCommand, L"\u9000\u51FA");
+    RefreshLaunchAtStartupState();
+    AppendMenuW(menu, MF_STRING, kMenuMoveCommand, kMoveMenuText);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(
+        menu,
+        MF_STRING | (gLaunchAtStartupEnabled ? MF_CHECKED : MF_UNCHECKED),
+        kMenuStartupCommand,
+        kStartupMenuText);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExitCommand, kExitMenuText);
+    SetMenuDefaultItem(menu, kMenuMoveCommand, FALSE);
 
+    // 与托盘资源管理器一致：先用 AttachThreadInput 抢到前台，菜单才能正常弹出和消失。
+    const DWORD currentThreadId = GetCurrentThreadId();
+    HWND foregroundWindow = GetForegroundWindow();
+    const DWORD foregroundThreadId = foregroundWindow != nullptr
+        ? GetWindowThreadProcessId(foregroundWindow, nullptr) : 0;
+    const bool attachInput = foregroundThreadId != 0 && foregroundThreadId != currentThreadId;
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, foregroundThreadId, TRUE);
+    }
+    BringWindowToTop(windowHandle);
     SetForegroundWindow(windowHandle);
+    SetActiveWindow(windowHandle);
+    if (attachInput) {
+        AttachThreadInput(currentThreadId, foregroundThreadId, FALSE);
+    }
+
     const UINT command = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -232,9 +397,29 @@ void ShowContextMenu(HWND windowHandle, POINT cursorPosition) {
         windowHandle,
         nullptr);
     DestroyMenu(menu);
+    PostMessageW(windowHandle, WM_NULL, 0, 0);
 
-    if (command == kMenuExitCommand) {
+    switch (command) {
+    case kMenuMoveCommand:
+        MoveActiveWindowToOtherMonitor(gMenuTargetWindow);
+        return;
+
+    case kMenuStartupCommand: {
+        const bool targetState = !gLaunchAtStartupEnabled;
+        if (SetLaunchAtStartupEnabled(targetState)) {
+            gLaunchAtStartupEnabled = targetState;
+        } else {
+            RefreshLaunchAtStartupState();
+        }
+        return;
+    }
+
+    case kMenuExitCommand:
         DestroyWindow(windowHandle);
+        return;
+
+    default:
+        return;
     }
 }
 
@@ -246,16 +431,28 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
 
     switch (message) {
     case WM_CREATE:
+        RefreshLaunchAtStartupState();
         gTrayIcon = CreateTrayIcon();
-        InstallWindowTrackingHooks();
+        gForegroundHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            nullptr,
+            HandleWinEvent,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT);
         UpdateTrayIcon(windowHandle, NIM_ADD);
         return 0;
 
-    case kTrayCallbackMessage:
+    case kTrayCallbackMessage: {
+        if (static_cast<UINT>(wParam) != kTrayIconId) {
+            return 0;
+        }
+
         switch (static_cast<UINT>(lParam)) {
-        case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
         case NIN_SELECT:
+        case NIN_KEYSELECT:
             if (ShouldSuppressDuplicateClick()) {
                 return 0;
             }
@@ -264,19 +461,26 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
 
         case WM_RBUTTONUP:
         case WM_CONTEXTMENU: {
+            // 菜单会把前台切到 #32768，先锁定用户点击前正在使用的窗口。
+            gMenuTargetWindow = GetTargetWindow();
             POINT cursorPosition{};
             GetCursorPos(&cursorPosition);
             ShowContextMenu(windowHandle, cursorPosition);
+            gMenuTargetWindow = nullptr;
             return 0;
         }
 
         default:
             return 0;
         }
+    }
 
     case WM_DESTROY:
         UpdateTrayIcon(windowHandle, NIM_DELETE);
-        RemoveWindowTrackingHooks();
+        if (gForegroundHook != nullptr) {
+            UnhookWinEvent(gForegroundHook);
+            gForegroundHook = nullptr;
+        }
         if (gTrayIcon != nullptr) {
             DestroyIcon(gTrayIcon);
             gTrayIcon = nullptr;
@@ -292,12 +496,7 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TrayDualScreen_SingleInstance");
-    if (mutex == nullptr || GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (mutex != nullptr) {
-            ReleaseMutex(mutex);
-            CloseHandle(mutex);
-        }
+    if (!AcquireSingleInstanceMutex()) {
         return 0;
     }
 
@@ -311,6 +510,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
     windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
 
     if (RegisterClassExW(&windowClass) == 0) {
+        ReleaseSingleInstanceMutex();
         return 1;
     }
 
@@ -329,6 +529,7 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         nullptr);
 
     if (windowHandle == nullptr) {
+        ReleaseSingleInstanceMutex();
         return 1;
     }
 
@@ -338,10 +539,6 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&message);
     }
 
-    if (mutex != nullptr) {
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
-    }
-
+    ReleaseSingleInstanceMutex();
     return static_cast<int>(message.wParam);
 }

@@ -19,4 +19,11 @@ target_compile_definitions(TrayDualScreen PRIVATE
     NOMINMAX
 )
 
-target_link_libraries(TrayDualScreen PRIVATE shell32 user32)
+target_link_libraries(TrayDualScreen PRIVATE shell32 user32 gdi32 advapi32)
+
+add_custom_command(TARGET TrayDualScreen POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/dist"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:TrayDualScreen>"
+        "${CMAKE_SOURCE_DIR}/dist/TrayDualScreen.exe"
+)
