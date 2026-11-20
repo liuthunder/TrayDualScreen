@@ -21,6 +21,7 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuExitCommand = 2000;
 constexpr UINT kMenuStartupCommand = 2001;
 constexpr UINT kMenuMoveCommand = 2002;
+constexpr int kHotkeyId = 1;
 constexpr int kDesignIconSize = 16;
 
 UINT gTaskbarCreatedMessage = 0;
@@ -465,7 +466,14 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
     }
 
     switch (message) {
+    case WM_HOTKEY:
+        if (wParam == kHotkeyId) {
+            MoveActiveWindowToOtherMonitor();
+        }
+        return 0;
+
     case WM_CREATE:
+        RegisterHotKey(windowHandle, kHotkeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C');
         RefreshLaunchAtStartupState();
         gTrayIcon = CreateTrayIcon();
         gForegroundHook = SetWinEventHook(
@@ -512,6 +520,7 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
 
     case WM_DESTROY:
         UpdateTrayIcon(windowHandle, NIM_DELETE);
+        UnregisterHotKey(windowHandle, kHotkeyId);
         if (gForegroundHook != nullptr) {
             UnhookWinEvent(gForegroundHook);
             gForegroundHook = nullptr;

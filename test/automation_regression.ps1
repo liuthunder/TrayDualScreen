@@ -96,6 +96,9 @@ public static class TrayDualScreenTestNative {
     public static extern bool SetCursorPos(int x, int y);
 
     [DllImport("user32.dll")]
+    public static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
+
+    [DllImport("user32.dll")]
     public static extern int GetMenuItemCount(IntPtr hMenu);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -479,6 +482,24 @@ try {
     Write-TestResult `
         ($toggleBackSucceeded -and ($restoredValue -eq $expectedRestoredValue)) `
         'startup menu toggles back to the original state'
+
+    # Ctrl+Alt+C 是系统热键（RegisterHotKey），用真实按键注入验证。
+    [void][TrayDualScreenTestNative]::SetForegroundWindow($script:testForm.Handle)
+    Start-Sleep -Milliseconds 200
+    $monitorBeforeHotkey = [System.Windows.Forms.Screen]::FromHandle($script:testForm.Handle).DeviceName
+    [TrayDualScreenTestNative]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
+    [TrayDualScreenTestNative]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [TrayDualScreenTestNative]::keybd_event(0x43, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [TrayDualScreenTestNative]::keybd_event(0x43, 0, 2, [UIntPtr]::Zero)
+    [TrayDualScreenTestNative]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [TrayDualScreenTestNative]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+    $hotkeyMoved = Wait-WindowMovedAndMaximized `
+        -Window $script:testForm.Handle -InitialMonitor $monitorBeforeHotkey
+    Write-TestResult `
+        ($hotkeyMoved -and
+         ([TrayDualScreenTestNative]::GetForegroundWindow() -eq $script:testForm.Handle)) `
+        'Ctrl+Alt+C hotkey moves the window and keeps it active'
 
     $exitSucceeded = Invoke-TrayMenuItem -CommandId $menuExitCommand
     $processExited = $false
