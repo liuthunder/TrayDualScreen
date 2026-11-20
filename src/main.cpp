@@ -17,7 +17,6 @@ constexpr wchar_t kStartupRunKeyPath[] = L"Software\\Microsoft\\Windows\\Current
 constexpr wchar_t kStartupRunValueName[] = L"TrayDualScreen";
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\TrayDualScreenSingleInstance";
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
-constexpr UINT kRestoreFocusMessage = WM_APP + 2;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuExitCommand = 2000;
 constexpr UINT kMenuStartupCommand = 2001;
@@ -32,11 +31,6 @@ HANDLE gSingleInstanceMutex = nullptr;
 HWINEVENTHOOK gForegroundHook = nullptr;
 HWND gTrackedWindow = nullptr;
 HWND gMenuTargetWindow = nullptr;
-HWND gWinTargetWindow = nullptr;
-HWND gMainWindow = nullptr;
-HHOOK gKeyboardHook = nullptr;
-bool gWinKeyDown = false;
-bool gSuppressWinUp = false;
 
 bool AcquireSingleInstanceMutex() {
     gSingleInstanceMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
@@ -261,39 +255,6 @@ void MoveActiveWindowToOtherMonitor(HWND explicitTarget = nullptr) {
     gTrackedWindow = windowHandle;
 }
 
-// Win+C 被系统（Copilot/搜索）占用，RegisterHotKey 会失败，只能用低层键盘钩子拦截。
-// 吞掉 C 的按下和抬起，避免再触发系统快捷键；Win 键本身照常传递，不影响其它 Win 组合键。
-LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION) {
-        const auto* keyboard = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        const bool keyUp = (keyboard->flags & LLKHF_UP) != 0;
-        if (keyboard->vkCode == VK_LWIN || keyboard->vkCode == VK_RWIN) {
-            if (keyUp && gSuppressWinUp) {
-                // Win 抬起交给系统（否则 Win 键状态会卡住），处理完再把目标窗口置前。
-                gSuppressWinUp = false;
-                PostMessageW(gMainWindow, kRestoreFocusMessage, 0, 0);
-            }
-            gWinKeyDown = !keyUp;
-            // Win 按下就锁定当前窗口；随后系统可能把前台切到开始菜单。
-            if (!keyUp) {
-                gWinTargetWindow = IsTargetWindow(gTrackedWindow) ? gTrackedWindow : GetTargetWindow();
-            }
-        } else if (keyboard->vkCode == 'C' && gWinKeyDown) {
-            static DWORD lastHotkeyTick = 0;
-            const DWORD currentTick = GetTickCount();
-            if (!keyUp && currentTick - lastHotkeyTick > 300) {
-                if (IsTargetWindow(gWinTargetWindow)) {
-                    MoveActiveWindowToOtherMonitor(gWinTargetWindow);
-                }
-                lastHotkeyTick = currentTick;
-                gSuppressWinUp = true;
-            }
-            return 1;
-        }
-    }
-    return CallNextHookEx(gKeyboardHook, code, wParam, lParam);
-}
-
 bool ShouldSuppressDuplicateClick() {
     constexpr DWORD kDuplicateWindowMs = 300;
     const DWORD currentTick = GetTickCount();
@@ -503,26 +464,6 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
         return 0;
     }
 
-    if (message == kRestoreFocusMessage) {
-        // 搜索面板在 Win 抬起之后才出现，延迟一点再把目标窗口抢回前台。
-        SetTimer(windowHandle, 1, 200, nullptr);
-        return 0;
-    }
-    if (message == WM_TIMER && wParam == 1) {
-        KillTimer(windowHandle, 1);
-        wchar_t className[64]{};
-        HWND foregroundWindow = GetForegroundWindow();
-        GetClassNameW(foregroundWindow, className, static_cast<int>(std::size(className)));
-        if (lstrcmpW(className, L"Windows.UI.Core.CoreWindow") == 0) {
-            keybd_event(VK_ESCAPE, 0, 0, 0);
-            keybd_event(VK_ESCAPE, 0, 2, 0);
-        }
-        if (IsTargetWindow(gWinTargetWindow)) {
-            ActivateWindow(gWinTargetWindow);
-        }
-        return 0;
-    }
-
     switch (message) {
     case WM_CREATE:
         RefreshLaunchAtStartupState();
@@ -535,7 +476,6 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
             0,
             0,
             WINEVENT_OUTOFCONTEXT);
-        gKeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, GetModuleHandleW(nullptr), 0);
         UpdateTrayIcon(windowHandle, NIM_ADD);
         return 0;
 
@@ -575,10 +515,6 @@ LRESULT CALLBACK WindowProcedure(HWND windowHandle, UINT message, WPARAM wParam,
         if (gForegroundHook != nullptr) {
             UnhookWinEvent(gForegroundHook);
             gForegroundHook = nullptr;
-        }
-        if (gKeyboardHook != nullptr) {
-            UnhookWindowsHookEx(gKeyboardHook);
-            gKeyboardHook = nullptr;
         }
         if (gTrayIcon != nullptr) {
             DestroyIcon(gTrayIcon);
@@ -631,7 +567,6 @@ int WINAPI wWinMain(HINSTANCE instanceHandle, HINSTANCE, PWSTR, int) {
         ReleaseSingleInstanceMutex();
         return 1;
     }
-    gMainWindow = windowHandle;
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

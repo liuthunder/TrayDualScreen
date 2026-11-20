@@ -96,9 +96,6 @@ public static class TrayDualScreenTestNative {
     public static extern bool SetCursorPos(int x, int y);
 
     [DllImport("user32.dll")]
-    public static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
-
-    [DllImport("user32.dll")]
     public static extern int GetMenuItemCount(IntPtr hMenu);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -365,11 +362,6 @@ function Wait-WindowMovedAndMaximized {
 try {
     $script:originalStartupValue = Get-StartupValue
 
-    # 清理上次运行可能残留的搜索面板，否则它会抢占前台让窗口激活断言失败。
-    [TrayDualScreenTestNative]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
-    [TrayDualScreenTestNative]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 200
-
     # 清理上次测试可能残留的实例，否则单实例互斥体会让本次进程静默退出。
     Get-Process -Name 'TrayDualScreen' -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 300
@@ -487,31 +479,6 @@ try {
     Write-TestResult `
         ($toggleBackSucceeded -and ($restoredValue -eq $expectedRestoredValue)) `
         'startup menu toggles back to the original state'
-
-    # Win+C 是全局低层键盘钩子拦截的（系统热键已被占用），用真实按键注入验证。
-    [void][TrayDualScreenTestNative]::SetForegroundWindow($script:testForm.Handle)
-    Start-Sleep -Milliseconds 200
-    $monitorBeforeHotkey = [System.Windows.Forms.Screen]::FromHandle($script:testForm.Handle).DeviceName
-    [TrayDualScreenTestNative]::keybd_event(0x5B, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-    [TrayDualScreenTestNative]::keybd_event(0x43, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-    [TrayDualScreenTestNative]::keybd_event(0x43, 0, 2, [UIntPtr]::Zero)
-    [TrayDualScreenTestNative]::keybd_event(0x5B, 0, 2, [UIntPtr]::Zero)
-    $hotkeyMoved = Wait-WindowMovedAndMaximized `
-        -Window $script:testForm.Handle -InitialMonitor $monitorBeforeHotkey
-    # Win+C 会先弹出系统搜索面板，程序随后关闭它并抢回焦点，这里等焦点恢复完成。
-    $hotkeyFocusRestored = $false
-    $deadline = [DateTime]::UtcNow.AddSeconds(2)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ([TrayDualScreenTestNative]::GetForegroundWindow() -eq $script:testForm.Handle) {
-            $hotkeyFocusRestored = $true
-            break
-        }
-        Start-Sleep -Milliseconds 100
-    }
-    Write-TestResult ($hotkeyMoved -and $hotkeyFocusRestored) `
-        'Win+C hotkey moves the window and keeps it active'
 
     $exitSucceeded = Invoke-TrayMenuItem -CommandId $menuExitCommand
     $processExited = $false
